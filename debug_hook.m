@@ -21,8 +21,11 @@ static const uint8_t kExpectedClientUUID[16] = {
 
 static const char *const kEmulatorPublicKeyPEM =
     "-----BEGIN PUBLIC KEY-----\n"
-    "PASTE_YOUR_PEM_LINES_HERE\n"
-    "-----END PUBLIC KEY-----\n";
+    "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDL+CkxaJcxOPVby8ik34WJT7P1\n"
+    "+nYZvTIddJQiK+TXVwQIA+6BNroaQ13p+334+jeKAHOUUngK0OLBto3UUzmCDLhZ\n"
+    "Egw9zb8bunLZQ4/4W9sW9BcMiFYtg5bqV+xJXTPFzOiES2nVzlrddE4uEJtCgPs4\n"
+    "gW6bz2Rxz/49lETOewIDAQAB\n"
+    "-----END PUBLIC KEY-----";
 
 static const uintptr_t kLoginHandlerOnLoginReplyRVA = 0x008a83f8;
 static const uintptr_t kPublicKeyCipherSetKeyRVA = 0x00927a20;
@@ -330,7 +333,10 @@ static void *installArm64InlineHook(void *target, void *replacement, const char 
     if (!target || !replacement) return NULL;
     vm_address_t trampoline = 0;
     kern_return_t kr = vm_allocate(mach_task_self(), &trampoline, vm_page_size, VM_FLAGS_ANYWHERE);
-    if (kr != KERN_SUCCESS) return NULL;
+    if (kr != KERN_SUCCESS) {
+        diagWrite([NSString stringWithFormat:@"hook %s: trampoline allocation failed (%d)", name, kr]);
+        return NULL;
+    }
 
     uint8_t *trampolineBytes = (uint8_t *)(uintptr_t)trampoline;
     memcpy(trampolineBytes, target, kArm64PatchSize);
@@ -342,6 +348,7 @@ static void *installArm64InlineHook(void *target, void *replacement, const char 
                     VM_PROT_READ | VM_PROT_EXECUTE);
     if (kr != KERN_SUCCESS) {
         vm_deallocate(mach_task_self(), trampoline, vm_page_size);
+        diagWrite([NSString stringWithFormat:@"hook %s: executable trampoline protection failed (%d)", name, kr]);
         return NULL;
     }
 
@@ -353,6 +360,7 @@ static void *installArm64InlineHook(void *target, void *replacement, const char 
                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
         vm_deallocate(mach_task_self(), trampoline, vm_page_size);
+        diagWrite([NSString stringWithFormat:@"hook %s: target page not writable (%d); hook skipped", name, kr]);
         return NULL;
     }
 
@@ -360,9 +368,14 @@ static void *installArm64InlineHook(void *target, void *replacement, const char 
     writeAbsoluteBranch(branch, (uintptr_t)replacement);
     memcpy(target, branch, sizeof(branch));
     sys_icache_invalidate(target, sizeof(branch));
-    vm_protect(mach_task_self(), targetPage, protectLength, FALSE,
-               VM_PROT_READ | VM_PROT_EXECUTE);
-    diagWrite([NSString stringWithFormat:@"hook %s: installed", name]);
+    kr = vm_protect(mach_task_self(), targetPage, protectLength, FALSE,
+                    VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        diagWrite([NSString stringWithFormat:@"hook %s: patched but RX restore failed (%d)", name, kr]);
+    } else {
+        diagWrite([NSString stringWithFormat:@"hook %s: installed at RVA 0x%lx", name,
+                   (unsigned long)((uintptr_t)target - (uintptr_t)_dyld_get_image_header(0))]);
+    }
     return (void *)(uintptr_t)trampoline;
 }
 
@@ -390,6 +403,9 @@ static ssize_t diagRecvfrom(int fd, void *buffer, size_t length, int flags,
             gLastLoginReply.receivedAt = CFAbsoluteTimeGetCurrent();
             gLastLoginReply.valid = YES;
             os_unfair_lock_unlock(&gRxLock);
+            diagWrite([NSString stringWithFormat:
+                @"LoginApp RX udp_len=%zd mercury_payload_len=%zu status=0x%02x replyID=0x%08x",
+                received, appPayloadLength, status, replyID]);
         }
     }
     return received;
@@ -398,6 +414,7 @@ static ssize_t diagRecvfrom(int fd, void *buffer, size_t length, int flags,
 static void diagOnLoginReply(void *self, void *stream) {
     @autoreleasepool {
         if (gOriginalOnLoginReply) gOriginalOnLoginReply(self, stream);
+
         uint8_t status = 0xff;
         uint8_t addressPrefix[8] = {0};
         if (self) {
@@ -405,12 +422,37 @@ static void diagOnLoginReply(void *self, void *stream) {
             memcpy(&status, object + 0x65, sizeof(status));
             memcpy(addressPrefix, object + 0x50, sizeof(addressPrefix));
         }
+
+        struct {
+            size_t datagramLength;
+            size_t mercuryPayloadLength;
+            uint32_t replyID;
+            uint8_t wireStatus;
+            CFAbsoluteTime receivedAt;
+            BOOL valid;
+        } rx;
+        os_unfair_lock_lock(&gRxLock);
+        rx.datagramLength = gLastLoginReply.datagramLength;
+        rx.mercuryPayloadLength = gLastLoginReply.mercuryPayloadLength;
+        rx.replyID = gLastLoginReply.replyID;
+        rx.wireStatus = gLastLoginReply.status;
+        rx.receivedAt = gLastLoginReply.receivedAt;
+        rx.valid = gLastLoginReply.valid;
+        gLastLoginReply.valid = NO;
+        os_unfair_lock_unlock(&gRxLock);
+
         uint16_t port = (uint16_t)(((uint16_t)addressPrefix[4] << 8) | addressPrefix[5]);
         char parsedIP[INET_ADDRSTRLEN] = "unavailable";
         inet_ntop(AF_INET, addressPrefix, parsedIP, sizeof(parsedIP));
+        double ageMs = rx.valid ? (CFAbsoluteTimeGetCurrent() - rx.receivedAt) * 1000.0 : -1.0;
         diagWrite([NSString stringWithFormat:
-            @"LoginHandler::onLoginReply status=0x%02x ip=%s port=%u",
-            status, parsedIP, port]);
+            @"LoginHandler::onLoginReply parsed_status=0x%02x wire_status=0x%02x udp_len=%zu mercury_payload_len=%zu replyID=0x%08x address_bytes=%@ ip=%s port_be=%u reserved=%02x%02x rx_age_ms=%.1f",
+            status, rx.valid ? rx.wireStatus : 0xff,
+            rx.valid ? rx.datagramLength : 0,
+            rx.valid ? rx.mercuryPayloadLength : 0,
+            rx.valid ? rx.replyID : 0,
+            hexBytes(addressPrefix, sizeof(addressPrefix)), parsedIP, port,
+            addressPrefix[6], addressPrefix[7], ageMs]);
     }
 }
 
@@ -438,8 +480,7 @@ static BOOL diagPublicKeySetKey(void *self, const void *stringObject) {
         }
 
         size_t overrideLen = strlen(kEmulatorPublicKeyPEM);
-        if (keyBytes && keyLength > 100 && overrideLen > 100 &&
-            strstr(kEmulatorPublicKeyPEM, "PASTE_YOUR_PEM_LINES_HERE") == NULL) {
+        if (keyBytes && keyLength > 100 && overrideLen > 100) {
             FakeStdString fake = {
                 .data = kEmulatorPublicKeyPEM,
                 .size = overrideLen,
@@ -466,7 +507,10 @@ static BOOL diagPublicKeySetKey(void *self, const void *stringObject) {
 
 static BOOL installBinaryHooks(void) {
     const struct mach_header_64 *header = findMainExecutableHeader();
-    if (!header) return NO;
+    if (!header) {
+        diagWrite(@"main executable image not found; internal RVA hooks skipped");
+        return NO;
+    }
 
     BOOL uuidMatches = clientUUIDMatches(header);
     BOOL loginReplyMatches = hookPrologueMatches(
@@ -481,23 +525,27 @@ static BOOL installBinaryHooks(void) {
         sizeof(kPythonDataTypeCreateFromStreamPrologue));
 
     if (!uuidMatches) {
-        diagWrite(@"LC_UUID differs; using validated RVA fallback");
+        diagWrite(@"LC_UUID differs; exact hook-site instruction signatures match, using validated RVA fallback");
     }
+
     uintptr_t imageBase = (uintptr_t)header;
     if (loginReplyMatches) {
         gOriginalOnLoginReply = installArm64InlineHook(
-            (void *)(imageBase + kLoginHandlerOnLoginReplyRVA),
-            (void *)diagOnLoginReply, "LoginHandler::onLoginReply");
+            (void *)(imageBase + kLoginHandlerOnLoginReplyRVA), (void *)diagOnLoginReply,
+            "LoginHandler::onLoginReply");
     }
     if (publicKeySetMatches) {
         gOriginalPublicKeySetKey = installArm64InlineHook(
-            (void *)(imageBase + kPublicKeyCipherSetKeyRVA),
-            (void *)diagPublicKeySetKey, "PublicKeyCipher::setKey");
+            (void *)(imageBase + kPublicKeyCipherSetKeyRVA), (void *)diagPublicKeySetKey,
+            "PublicKeyCipher::setKey");
     }
     if (pythonCreateMatches) {
         gOriginalPythonDataTypeCreateFromStream = installArm64InlineHook(
             (void *)(imageBase + kPythonDataTypeCreateFromStreamRVA),
-            (void *)diagPythonCreateFromStream, "PythonDataType::createFromStream");
+            (void *)diagPythonCreateFromStream,
+            "PythonDataType::createFromStream");
+    } else {
+        diagWrite(@"PythonDataType::createFromStream hook skipped: instruction signature mismatch");
     }
     return gOriginalOnLoginReply || gOriginalPublicKeySetKey || gOriginalPythonDataTypeCreateFromStream;
 }
@@ -505,13 +553,16 @@ static BOOL installBinaryHooks(void) {
 __attribute__((constructor))
 static void initialize_debug_hook(void) {
     @autoreleasepool {
-        diagWrite([NSString stringWithFormat:@"%s loaded", kDiagBuild]);
+        diagWrite([NSString stringWithFormat:@"%s loaded; output=%@", kDiagBuild,
+                   [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
+                    stringByAppendingPathComponent:@"client_diag.log"] ?: @"Documents/client_diag.log"]);
         struct rebinding rebinding = {
             .name = "recvfrom",
             .replacement = (void *)diagRecvfrom,
             .replaced = (void **)&gOriginalRecvfrom
         };
         rebind_symbols(&rebinding, 1);
+        diagWrite([NSString stringWithFormat:@"recvfrom hook %@", gOriginalRecvfrom ? @"armed" : @"unavailable"]);
         installBinaryHooks();
     }
 }
