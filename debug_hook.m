@@ -55,7 +55,7 @@ static const uint8_t kPythonDataTypeCreateFromStreamPrologue[] = {
     0xff, 0x43, 0x01, 0xd1, 0xf6, 0x57, 0x02, 0xa9,
     0xf4, 0x4f, 0x03, 0xa9, 0xfd, 0x7b, 0x04, 0xa9
 };
-static const size_t kArm64PatchSize = 16;
+enum { kArm64PatchSize = 16 };
 
 static os_unfair_lock gFileLock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock gRxLock = OS_UNFAIR_LOCK_INIT;
@@ -103,10 +103,10 @@ static NSString *hexBytes(const uint8_t *bytes, size_t length);
 
 static BOOL safeReadMemory(uintptr_t address, void *destination, size_t length) {
     if (!address || !destination || !length) return NO;
-    mach_vm_size_t copied = 0;
-    kern_return_t result = mach_vm_read_overwrite(
-        mach_task_self(), (mach_vm_address_t)address, (mach_vm_size_t)length,
-        (mach_vm_address_t)(uintptr_t)destination, &copied);
+    vm_size_t copied = 0;
+    kern_return_t result = vm_read_overwrite(
+        mach_task_self(), (vm_address_t)address, (vm_size_t)length,
+        (vm_address_t)(uintptr_t)destination, &copied);
     return result == KERN_SUCCESS && copied == length;
 }
 
