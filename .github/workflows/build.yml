@@ -28,7 +28,7 @@ jobs:
       run: |
         SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
         clang -dynamiclib -arch arm64 -miphoneos-version-min=14.0 -fobjc-arc -isysroot "$SDK_PATH" \
-          -framework Foundation -framework CoreFoundation -lcommonCrypto debug_hook.m fishhook.c -o debug_hook.dylib
+          -framework Foundation -framework CoreFoundation debug_hook.m fishhook.c -o debug_hook.dylib
         ldid -S debug_hook.dylib
 
     - name: Upload Dylib
