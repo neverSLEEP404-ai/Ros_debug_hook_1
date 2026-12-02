@@ -7,45 +7,30 @@
 #import <mach-o/loader.h>
 #import <os/lock.h>
 #import <sys/socket.h>
-#import <sys/mman.h>
 #import <arpa/inet.h>
 #import <stdatomic.h>
 #import <stdint.h>
 #import <string.h>
 #import "fishhook.h"
 
-// DIAG_002 validates the code at every hook site. Sideloading may rewrite
-// LC_UUID, so UUID is informational; these instruction signatures are the
-// required build guard before any internal RVA hook is installed.
-static const char *const kDiagBuild = "DIAG_004_PYTHON_STREAM_CURSOR";
+static const char *const kDiagBuild = "DIAG_005_RSA_AND_PYTHON_CURSOR";
 static const uint8_t kExpectedClientUUID[16] = {
     0x43, 0x17, 0x78, 0x11, 0x76, 0x7c, 0x31, 0x59,
     0x82, 0x00, 0xee, 0xc0, 0x13, 0xa1, 0x13, 0x98
 };
 
+static const char *const kEmulatorPublicKeyPEM =
+    "-----BEGIN PUBLIC KEY-----\n"
+    "PASTE_YOUR_PEM_LINES_HERE\n"
+    "-----END PUBLIC KEY-----\n";
+
 static const uintptr_t kLoginHandlerOnLoginReplyRVA = 0x008a83f8;
-static const uintptr_t kEncryptionFilterInitKeyStringRVA = 0x0091c2e0;
-static const uintptr_t kEncryptionFilterInitKeyRawRVA = 0x0091c448;
-// PublicKeyCipher::setKey(const std::string &) in the matching 2022 client.
 static const uintptr_t kPublicKeyCipherSetKeyRVA = 0x00927a20;
-// Verified from the PythonDataType RTTI/vtable in this Mach-O. The vtable
-// slot resolves to __TEXT,__text RVA 0x008fa210; x0=this, x1=MemoryIStream&,
-// and x8 is the indirect result slot (not x2).
 static const uintptr_t kPythonDataTypeCreateFromStreamRVA = 0x008fa210;
+
 static const uint8_t kLoginReplyPrologue[] = {
     0xff, 0x83, 0x03, 0xd1, 0xfa, 0x67, 0x09, 0xa9,
     0xf8, 0x5f, 0x0a, 0xa9, 0xf6, 0x57, 0x0b, 0xa9
-};
-static const uint8_t kInitKeyStringPrologue[] = {
-    0xff, 0x43, 0x01, 0xd1, 0xf8, 0x5f, 0x01, 0xa9,
-    0xf6, 0x57, 0x02, 0xa9, 0xf4, 0x4f, 0x03, 0xa9,
-    0xfd, 0x7b, 0x04, 0xa9, 0xfd, 0x03, 0x01, 0x91
-};
-static const uint8_t kInitKeyRawPrologue[] = {
-    0xff, 0x43, 0x01, 0xd1, 0xf8, 0x5f, 0x01, 0xa9,
-    0xf6, 0x57, 0x02, 0xa9, 0xf4, 0x4f, 0x03, 0xa9,
-    0xfd, 0x7b, 0x04, 0xa9, 0xfd, 0x03, 0x01, 0x91,
-    0x1f, 0x08, 0x00, 0xb9
 };
 static const uint8_t kPublicKeySetKeyPrologue[] = {
     0xff, 0x03, 0x01, 0xd1, 0xf6, 0x57, 0x01, 0xa9,
@@ -72,8 +57,6 @@ static struct {
 
 static ssize_t (*gOriginalRecvfrom)(int, void *, size_t, int, struct sockaddr *, socklen_t *);
 static void (*gOriginalOnLoginReply)(void *, void *);
-static void (*gOriginalInitKeyString)(void *, const void *);
-static void (*gOriginalInitKeyRaw)(void *, uint32_t, const void *);
 static BOOL (*gOriginalPublicKeySetKey)(void *, const void *);
 void *gOriginalPythonDataTypeCreateFromStream;
 
@@ -181,7 +164,6 @@ static NSString *pythonObjectTypeName(uintptr_t object) {
     if (!object || !safeReadMemory(object + sizeof(uintptr_t), &typeObject, sizeof(typeObject)) || !typeObject) {
         return @"null-or-unreadable";
     }
-    // CPython 2.x PyTypeObject::tp_name follows the 24-byte type header.
     uintptr_t nameAddress = 0;
     if (!safeReadMemory(typeObject + 24, &nameAddress, sizeof(nameAddress)) || !nameAddress) {
         return @"non-null-type-name-unreadable";
@@ -225,8 +207,6 @@ static void diagPythonAfter(uintptr_t self, uintptr_t stream, uintptr_t outSlot,
         typeName, failedUnpickle ? @"FailedUnpickle" : (typeReadable ? @"valid-PyObject" : (resultObject ? @"non-null-type-unverified" : @"null-PyObject"))]);
 }
 
-// Preserve x8: this method returns its C++ result through the ARM64 indirect
-// result register. The first 16 target bytes are verified PC-independent ops.
 __attribute__((naked)) static void diagPythonCreateFromStream(void) {
     __asm__ volatile(
         "sub sp, sp, #0x70\n"
@@ -300,13 +280,6 @@ static NSString *hexBytes(const uint8_t *bytes, size_t length) {
     return out;
 }
 
-static NSString *keyFingerprint(const void *key, uint32_t length) {
-    if (!key || length < 4 || length > 56) return @"unavailable";
-    uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {0};
-    if (!CC_SHA256(key, (CC_LONG)length, digest)) return @"sha256-failed";
-    return hexBytes(digest, 6); // Same 12-hex-character prefix used by LoginApp.
-}
-
 static const struct mach_header_64 *findMainExecutableHeader(void) {
     uint32_t imageCount = _dyld_image_count();
     for (uint32_t index = 0; index < imageCount; ++index) {
@@ -346,7 +319,6 @@ static BOOL hookPrologueMatches(const struct mach_header_64 *header,
 }
 
 static void writeAbsoluteBranch(uint8_t out[kArm64PatchSize], uintptr_t destination) {
-    // ldr x17, #8 ; br x17 ; .quad destination
     const uint32_t ldrX17Literal = 0x58000051;
     const uint32_t brX17 = 0xd61f0220;
     memcpy(out, &ldrX17Literal, sizeof(ldrX17Literal));
@@ -358,10 +330,7 @@ static void *installArm64InlineHook(void *target, void *replacement, const char 
     if (!target || !replacement) return NULL;
     vm_address_t trampoline = 0;
     kern_return_t kr = vm_allocate(mach_task_self(), &trampoline, vm_page_size, VM_FLAGS_ANYWHERE);
-    if (kr != KERN_SUCCESS) {
-        diagWrite([NSString stringWithFormat:@"hook %s: trampoline allocation failed (%d)", name, kr]);
-        return NULL;
-    }
+    if (kr != KERN_SUCCESS) return NULL;
 
     uint8_t *trampolineBytes = (uint8_t *)(uintptr_t)trampoline;
     memcpy(trampolineBytes, target, kArm64PatchSize);
@@ -373,7 +342,6 @@ static void *installArm64InlineHook(void *target, void *replacement, const char 
                     VM_PROT_READ | VM_PROT_EXECUTE);
     if (kr != KERN_SUCCESS) {
         vm_deallocate(mach_task_self(), trampoline, vm_page_size);
-        diagWrite([NSString stringWithFormat:@"hook %s: executable trampoline protection failed (%d)", name, kr]);
         return NULL;
     }
 
@@ -385,7 +353,6 @@ static void *installArm64InlineHook(void *target, void *replacement, const char 
                     VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
         vm_deallocate(mach_task_self(), trampoline, vm_page_size);
-        diagWrite([NSString stringWithFormat:@"hook %s: target page not writable (%d); hook skipped", name, kr]);
         return NULL;
     }
 
@@ -393,14 +360,9 @@ static void *installArm64InlineHook(void *target, void *replacement, const char 
     writeAbsoluteBranch(branch, (uintptr_t)replacement);
     memcpy(target, branch, sizeof(branch));
     sys_icache_invalidate(target, sizeof(branch));
-    kr = vm_protect(mach_task_self(), targetPage, protectLength, FALSE,
-                    VM_PROT_READ | VM_PROT_EXECUTE);
-    if (kr != KERN_SUCCESS) {
-        diagWrite([NSString stringWithFormat:@"hook %s: patched but RX restore failed (%d)", name, kr]);
-    } else {
-        diagWrite([NSString stringWithFormat:@"hook %s: installed at RVA 0x%lx", name,
-                   (unsigned long)((uintptr_t)target - (uintptr_t)_dyld_get_image_header(0))]);
-    }
+    vm_protect(mach_task_self(), targetPage, protectLength, FALSE,
+               VM_PROT_READ | VM_PROT_EXECUTE);
+    diagWrite([NSString stringWithFormat:@"hook %s: installed", name]);
     return (void *)(uintptr_t)trampoline;
 }
 
@@ -428,9 +390,6 @@ static ssize_t diagRecvfrom(int fd, void *buffer, size_t length, int flags,
             gLastLoginReply.receivedAt = CFAbsoluteTimeGetCurrent();
             gLastLoginReply.valid = YES;
             os_unfair_lock_unlock(&gRxLock);
-            diagWrite([NSString stringWithFormat:
-                @"LoginApp RX udp_len=%zd mercury_payload_len=%zu status=0x%02x replyID=0x%08x",
-                received, appPayloadLength, status, replyID]);
         }
     }
     return received;
@@ -438,83 +397,28 @@ static ssize_t diagRecvfrom(int fd, void *buffer, size_t length, int flags,
 
 static void diagOnLoginReply(void *self, void *stream) {
     @autoreleasepool {
-    if (gOriginalOnLoginReply) gOriginalOnLoginReply(self, stream);
-
-    uint8_t status = 0xff;
-    uint8_t addressPrefix[8] = {0};
-    if (self) {
-        const uint8_t *object = (const uint8_t *)self;
-        memcpy(&status, object + 0x65, sizeof(status));
-        // The disassembly copies 0x14 reply-record bytes to this+0x50.
-        // Log only bytes 0..7 (family/port/address candidate); bytes at 8+
-        // can overlap the protocol session key and are intentionally omitted.
-        memcpy(addressPrefix, object + 0x50, sizeof(addressPrefix));
-    }
-
-    struct {
-        size_t datagramLength;
-        size_t mercuryPayloadLength;
-        uint32_t replyID;
-        uint8_t wireStatus;
-        CFAbsoluteTime receivedAt;
-        BOOL valid;
-    } rx;
-    os_unfair_lock_lock(&gRxLock);
-    rx.datagramLength = gLastLoginReply.datagramLength;
-    rx.mercuryPayloadLength = gLastLoginReply.mercuryPayloadLength;
-    rx.replyID = gLastLoginReply.replyID;
-    rx.wireStatus = gLastLoginReply.status;
-    rx.receivedAt = gLastLoginReply.receivedAt;
-    rx.valid = gLastLoginReply.valid;
-    gLastLoginReply.valid = NO;
-    os_unfair_lock_unlock(&gRxLock);
-
-    uint16_t port = (uint16_t)(((uint16_t)addressPrefix[4] << 8) | addressPrefix[5]);
-    char parsedIP[INET_ADDRSTRLEN] = "unavailable";
-    inet_ntop(AF_INET, addressPrefix, parsedIP, sizeof(parsedIP));
-    double ageMs = rx.valid ? (CFAbsoluteTimeGetCurrent() - rx.receivedAt) * 1000.0 : -1.0;
-    diagWrite([NSString stringWithFormat:
-        @"LoginHandler::onLoginReply parsed_status=0x%02x wire_status=0x%02x udp_len=%zu mercury_payload_len=%zu replyID=0x%08x address_bytes=%@ ip=%s port_be=%u reserved=%02x%02x rx_age_ms=%.1f",
-        status, rx.valid ? rx.wireStatus : 0xff,
-        rx.valid ? rx.datagramLength : 0,
-        rx.valid ? rx.mercuryPayloadLength : 0,
-        rx.valid ? rx.replyID : 0,
-        hexBytes(addressPrefix, sizeof(addressPrefix)), parsedIP, port,
-        addressPrefix[6], addressPrefix[7], ageMs]);
-    }
-}
-
-static void diagInitKeyRaw(void *self, uint32_t keyLength, const void *key) {
-    @autoreleasepool {
-    NSString *fingerprint = keyFingerprint(key, keyLength);
-    diagWrite([NSString stringWithFormat:@"EncryptionFilter::initKey kind=raw length=%u sha256=%@",
-               keyLength, fingerprint]);
-    if (gOriginalInitKeyRaw) gOriginalInitKeyRaw(self, keyLength, key);
-    }
-}
-
-static void diagInitKeyString(void *self, const void *stringObject) {
-    @autoreleasepool {
-    const uint8_t *object = (const uint8_t *)stringObject;
-    uint32_t keyLength = 0;
-    const void *key = NULL;
-    if (object) {
-        int8_t marker = 0;
-        memcpy(&marker, object + 0x17, sizeof(marker));
-        if (marker < 0) {
-            memcpy(&keyLength, object + 8, sizeof(keyLength));
-            memcpy(&key, object + 0x10, sizeof(key));
-        } else {
-            keyLength = (uint8_t)marker;
-            key = object;
+        if (gOriginalOnLoginReply) gOriginalOnLoginReply(self, stream);
+        uint8_t status = 0xff;
+        uint8_t addressPrefix[8] = {0};
+        if (self) {
+            const uint8_t *object = (const uint8_t *)self;
+            memcpy(&status, object + 0x65, sizeof(status));
+            memcpy(addressPrefix, object + 0x50, sizeof(addressPrefix));
         }
-    }
-    NSString *fingerprint = keyFingerprint(key, keyLength);
-    diagWrite([NSString stringWithFormat:@"EncryptionFilter::initKey kind=string length=%u sha256=%@",
-               keyLength, fingerprint]);
-    if (gOriginalInitKeyString) gOriginalInitKeyString(self, stringObject);
+        uint16_t port = (uint16_t)(((uint16_t)addressPrefix[4] << 8) | addressPrefix[5]);
+        char parsedIP[INET_ADDRSTRLEN] = "unavailable";
+        inet_ntop(AF_INET, addressPrefix, parsedIP, sizeof(parsedIP));
+        diagWrite([NSString stringWithFormat:
+            @"LoginHandler::onLoginReply status=0x%02x ip=%s port=%u",
+            status, parsedIP, port]);
     }
 }
+
+typedef struct {
+    const char *data;
+    size_t size;
+    size_t cap;
+} FakeStdString;
 
 static BOOL diagPublicKeySetKey(void *self, const void *stringObject) {
     @autoreleasepool {
@@ -525,8 +429,6 @@ static BOOL diagPublicKeySetKey(void *self, const void *stringObject) {
             int8_t marker = 0;
             memcpy(&marker, object + 0x17, sizeof(marker));
             if (marker < 0) {
-                // The inspected ARM64 setKey body loads the long-string data
-                // pointer from object[0] and its byte length from object[8].
                 memcpy(&keyBytes, object, sizeof(keyBytes));
                 memcpy(&keyLength, object + 8, sizeof(keyLength));
             } else {
@@ -535,43 +437,41 @@ static BOOL diagPublicKeySetKey(void *self, const void *stringObject) {
             }
         }
 
-        if (keyBytes && keyLength > 0 && keyLength <= 1024) {
+        size_t overrideLen = strlen(kEmulatorPublicKeyPEM);
+        if (keyBytes && keyLength > 100 && overrideLen > 100 &&
+            strstr(kEmulatorPublicKeyPEM, "PASTE_YOUR_PEM_LINES_HERE") == NULL) {
+            FakeStdString fake = {
+                .data = kEmulatorPublicKeyPEM,
+                .size = overrideLen,
+                .cap = (overrideLen + 1) | ((size_t)1 << (sizeof(size_t) * 8 - 1))
+            };
             uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {0};
-            CC_SHA256(keyBytes, (CC_LONG)keyLength, digest);
+            CC_SHA256(kEmulatorPublicKeyPEM, (CC_LONG)overrideLen, digest);
+            BOOL result = gOriginalPublicKeySetKey
+                ? gOriginalPublicKeySetKey(self, &fake) : NO;
             diagWrite([NSString stringWithFormat:
-                @"PublicKeyCipher::setKey input length=%zu sha256=%@ bytes_hex=%@",
-                keyLength, hexBytes(digest, sizeof(digest)), hexBytes(keyBytes, keyLength)]);
-        } else {
-            diagWrite([NSString stringWithFormat:
-                @"PublicKeyCipher::setKey input unavailable length=%zu object_prefix=%@",
-                keyLength, object ? hexBytes(object, 24) : @"null"]);
+                @"PublicKeyCipher::setKey OVERRIDE length=%zu sha256=%@ result=%d",
+                overrideLen, hexBytes(digest, sizeof(digest)), result ? 1 : 0]);
+            return result;
         }
 
         BOOL result = gOriginalPublicKeySetKey
             ? gOriginalPublicKeySetKey(self, stringObject) : NO;
         diagWrite([NSString stringWithFormat:
-            @"PublicKeyCipher::setKey result=%d", result ? 1 : 0]);
+            @"PublicKeyCipher::setKey passthrough length=%zu result=%d",
+            keyLength, result ? 1 : 0]);
         return result;
     }
 }
 
 static BOOL installBinaryHooks(void) {
     const struct mach_header_64 *header = findMainExecutableHeader();
-    if (!header) {
-        diagWrite(@"main executable image not found; internal RVA hooks skipped");
-        return NO;
-    }
+    if (!header) return NO;
 
     BOOL uuidMatches = clientUUIDMatches(header);
     BOOL loginReplyMatches = hookPrologueMatches(
         header, kLoginHandlerOnLoginReplyRVA,
         kLoginReplyPrologue, sizeof(kLoginReplyPrologue));
-    BOOL initStringMatches = hookPrologueMatches(
-        header, kEncryptionFilterInitKeyStringRVA,
-        kInitKeyStringPrologue, sizeof(kInitKeyStringPrologue));
-    BOOL initRawMatches = hookPrologueMatches(
-        header, kEncryptionFilterInitKeyRawRVA,
-        kInitKeyRawPrologue, sizeof(kInitKeyRawPrologue));
     BOOL publicKeySetMatches = hookPrologueMatches(
         header, kPublicKeyCipherSetKeyRVA,
         kPublicKeySetKeyPrologue, sizeof(kPublicKeySetKeyPrologue));
@@ -579,54 +479,39 @@ static BOOL installBinaryHooks(void) {
         header, kPythonDataTypeCreateFromStreamRVA,
         kPythonDataTypeCreateFromStreamPrologue,
         sizeof(kPythonDataTypeCreateFromStreamPrologue));
-    if (!loginReplyMatches || !initStringMatches || !initRawMatches || !publicKeySetMatches) {
-        diagWrite([NSString stringWithFormat:
-            @"internal hooks skipped: code signature mismatch uuid_match=%d login_reply=%d init_string=%d init_raw=%d public_key_set=%d",
-            uuidMatches, loginReplyMatches, initStringMatches, initRawMatches, publicKeySetMatches]);
-        return NO;
-    }
-    if (!uuidMatches) {
-        diagWrite(@"LC_UUID differs; exact hook-site instruction signatures match, using validated RVA fallback");
-    }
 
+    if (!uuidMatches) {
+        diagWrite(@"LC_UUID differs; using validated RVA fallback");
+    }
     uintptr_t imageBase = (uintptr_t)header;
-    gOriginalOnLoginReply = installArm64InlineHook(
-        (void *)(imageBase + kLoginHandlerOnLoginReplyRVA), (void *)diagOnLoginReply,
-        "LoginHandler::onLoginReply");
-    gOriginalInitKeyString = installArm64InlineHook(
-        (void *)(imageBase + kEncryptionFilterInitKeyStringRVA), (void *)diagInitKeyString,
-        "EncryptionFilter::initKey(string)");
-    gOriginalInitKeyRaw = installArm64InlineHook(
-        (void *)(imageBase + kEncryptionFilterInitKeyRawRVA), (void *)diagInitKeyRaw,
-        "EncryptionFilter::initKey(raw)");
-    gOriginalPublicKeySetKey = installArm64InlineHook(
-        (void *)(imageBase + kPublicKeyCipherSetKeyRVA), (void *)diagPublicKeySetKey,
-        "PublicKeyCipher::setKey");
+    if (loginReplyMatches) {
+        gOriginalOnLoginReply = installArm64InlineHook(
+            (void *)(imageBase + kLoginHandlerOnLoginReplyRVA),
+            (void *)diagOnLoginReply, "LoginHandler::onLoginReply");
+    }
+    if (publicKeySetMatches) {
+        gOriginalPublicKeySetKey = installArm64InlineHook(
+            (void *)(imageBase + kPublicKeyCipherSetKeyRVA),
+            (void *)diagPublicKeySetKey, "PublicKeyCipher::setKey");
+    }
     if (pythonCreateMatches) {
         gOriginalPythonDataTypeCreateFromStream = installArm64InlineHook(
             (void *)(imageBase + kPythonDataTypeCreateFromStreamRVA),
-            (void *)diagPythonCreateFromStream,
-            "PythonDataType::createFromStream");
-    } else {
-        diagWrite(@"PythonDataType::createFromStream hook skipped: instruction signature mismatch");
+            (void *)diagPythonCreateFromStream, "PythonDataType::createFromStream");
     }
-    return gOriginalOnLoginReply || gOriginalInitKeyString || gOriginalInitKeyRaw ||
-        gOriginalPublicKeySetKey || gOriginalPythonDataTypeCreateFromStream;
+    return gOriginalOnLoginReply || gOriginalPublicKeySetKey || gOriginalPythonDataTypeCreateFromStream;
 }
 
 __attribute__((constructor))
 static void initialize_debug_hook(void) {
     @autoreleasepool {
-        diagWrite([NSString stringWithFormat:@"%s loaded; output=%@", kDiagBuild,
-                   [[NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject]
-                    stringByAppendingPathComponent:@"client_diag.log"] ?: @"Documents/client_diag.log"]);
+        diagWrite([NSString stringWithFormat:@"%s loaded", kDiagBuild]);
         struct rebinding rebinding = {
             .name = "recvfrom",
             .replacement = (void *)diagRecvfrom,
             .replaced = (void **)&gOriginalRecvfrom
         };
         rebind_symbols(&rebinding, 1);
-        diagWrite([NSString stringWithFormat:@"recvfrom hook %@", gOriginalRecvfrom ? @"armed" : @"unavailable"]);
         installBinaryHooks();
     }
 }
